@@ -31,6 +31,7 @@
 #include "prime-scanout.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "color-management-v1-client-protocol.h"
+#include "tearing-control-v1-client-protocol.h"
 
 #define N_SCANOUT_BUFFERS 4
 #define MAX_SWAPCHAINS 16
@@ -62,6 +63,13 @@ struct ps_display {
     struct wp_color_management_surface_v1 *cm_surface;
     bool has_description;
   } color_surfaces[MAX_COLOR_SURFACES];
+
+  /* Tearing control, also one per wl_surface */
+  struct wp_tearing_control_manager_v1 *tearing_manager;
+  struct {
+    struct wl_surface *wl_surface;
+    struct wp_tearing_control_v1 *control;
+  } tearing_surfaces[MAX_COLOR_SURFACES];
 };
 
 struct app_image {
@@ -111,6 +119,7 @@ struct ps_swapchain {
   VkHdrMetadataEXT hdr_metadata;
   bool have_hdr_metadata;
   bool description_dirty;
+  bool tearing_dirty;
 
   bool logged_first_present;
   uint64_t presents;
@@ -253,6 +262,9 @@ registry_global (void *data, struct wl_registry *registry, uint32_t name,
 
   if (!strcmp (interface, zwp_linux_dmabuf_v1_interface.name) && version >= 4)
     d->dmabuf = wl_registry_bind (registry, name, &zwp_linux_dmabuf_v1_interface, 4);
+  else if (!strcmp (interface, wp_tearing_control_manager_v1_interface.name))
+    d->tearing_manager = wl_registry_bind (registry, name,
+                                           &wp_tearing_control_manager_v1_interface, 1);
   else if (!strcmp (interface, wp_color_manager_v1_interface.name))
     {
       d->color_manager = wl_registry_bind (registry, name, &wp_color_manager_v1_interface, 1);
@@ -733,6 +745,45 @@ apply_description (struct ps_swapchain *sc)
   wp_image_description_v1_destroy (desc);
 }
 
+/* Immediate mode means "show it now": the compositor may tear, as a game
+ * with vsync off expects. The other modes ask for vsync. Called with the
+ * display lock held. */
+static void
+apply_tearing (struct ps_swapchain *sc)
+{
+  struct ps_display *d = sc->display;
+  bool async = sc->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+  int slot = -1, free_slot = -1;
+
+  sc->tearing_dirty = false;
+  if (!d->tearing_manager)
+    return;
+
+  for (int i = 0; i < MAX_COLOR_SURFACES; i++)
+    {
+      if (d->tearing_surfaces[i].wl_surface == sc->app_surface)
+        slot = i;
+      else if (!d->tearing_surfaces[i].wl_surface && free_slot < 0)
+        free_slot = i;
+    }
+  /* A surface that never asked for tearing has no control to reset */
+  if (slot < 0 && !async)
+    return;
+  if (slot < 0)
+    {
+      if (free_slot < 0)
+        return;
+      slot = free_slot;
+      d->tearing_surfaces[slot].wl_surface = sc->app_surface;
+      d->tearing_surfaces[slot].control =
+        wp_tearing_control_manager_v1_get_tearing_control (d->tearing_manager, sc->surface);
+    }
+  wp_tearing_control_v1_set_presentation_hint (d->tearing_surfaces[slot].control,
+    async ? WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC
+          : WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC);
+  ps_dbg ("presentation hint: %s", async ? "async (may tear)" : "vsync");
+}
+
 void
 ps_set_hdr_metadata (struct ps_device *dev, VkSwapchainKHR handle,
                      const VkHdrMetadataEXT *metadata)
@@ -793,6 +844,7 @@ ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info
   sc->color_space = info->imageColorSpace;
   sc->app_surface = surface->wl_surface;
   sc->description_dirty = true;
+  sc->tearing_dirty = true;
   for (int i = 0; i < N_SCANOUT_BUFFERS; i++)
     sc->buffers[i].fd = -1;
 
@@ -1149,6 +1201,8 @@ present_one (struct ps_swapchain *sc, uint32_t index,
   pthread_mutex_unlock (&sc->lock);
   if (dirty)
     apply_description (sc);
+  if (sc->tearing_dirty)
+    apply_tearing (sc);
 
   if (!sc->frame_callback)
     {
