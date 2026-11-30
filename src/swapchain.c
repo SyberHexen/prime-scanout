@@ -746,13 +746,22 @@ apply_description (struct ps_swapchain *sc)
 }
 
 /* Immediate mode means "show it now": the compositor may tear, as a game
- * with vsync off expects. The other modes ask for vsync. Called with the
- * display lock held. */
+ * with vsync off expects. The other modes ask for vsync. Opt-in
+ * (PRIME_SCANOUT_TEARING=1): Muffin holds async-hinted buffers until the
+ * vertical blank without tearing, which only caps the game at the refresh
+ * rate. Called with the display lock held. */
 static void
 apply_tearing (struct ps_swapchain *sc)
 {
   struct ps_display *d = sc->display;
-  bool async = sc->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+  static int enabled = -1;
+
+  if (enabled < 0)
+    {
+      const char *env = getenv ("PRIME_SCANOUT_TEARING");
+      enabled = env && !strcmp (env, "1");
+    }
+  bool async = enabled && sc->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   int slot = -1, free_slot = -1;
 
   sc->tearing_dirty = false;
