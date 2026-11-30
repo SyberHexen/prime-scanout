@@ -29,11 +29,13 @@
 
 #include "prime-scanout.h"
 #include "linux-dmabuf-v1-client-protocol.h"
+#include "color-management-v1-client-protocol.h"
 
 #define N_SCANOUT_BUFFERS 4
 #define MAX_SWAPCHAINS 16
 #define FRAME_WAIT_TIMEOUT_MS 100
 #define BUFFER_WAIT_TIMEOUT_MS 1000
+#define MAX_COLOR_SURFACES 16
 
 /* One per wl_display the game uses: the layer's view of the compositor */
 struct ps_display {
@@ -48,6 +50,17 @@ struct ps_display {
   int drm_fd;
   struct gbm_device *gbm;
   pthread_mutex_t lock;
+
+  /* Colour management: what the compositor supports */
+  struct wp_color_manager_v1 *color_manager;
+  bool cm_parametric, cm_mastering, cm_scrgb, cm_tf_pq, cm_primaries_bt2020;
+  /* Only one colour management surface per wl_surface is allowed: kept
+   * across the swapchains of a surface */
+  struct {
+    struct wl_surface *wl_surface;
+    struct wp_color_management_surface_v1 *cm_surface;
+    bool has_description;
+  } color_surfaces[MAX_COLOR_SURFACES];
 };
 
 struct app_image {
@@ -90,6 +103,14 @@ struct ps_swapchain {
   VkCommandPool pool;
 
   struct wl_callback *frame_callback;
+
+  /* HDR: the image description to set before the next commit */
+  VkColorSpaceKHR color_space;
+  struct wl_surface *app_surface;
+  VkHdrMetadataEXT hdr_metadata;
+  bool have_hdr_metadata;
+  bool description_dirty;
+
   bool logged_first_present;
   uint64_t presents;
 };
@@ -182,6 +203,42 @@ static const struct zwp_linux_dmabuf_feedback_v1_listener feedback_listener = {
   feedback_tranche_target_device, feedback_tranche_formats, feedback_tranche_flags,
 };
 
+static void cm_supported_intent (void *data, struct wp_color_manager_v1 *cm, uint32_t intent) {}
+
+static void
+cm_supported_feature (void *data, struct wp_color_manager_v1 *cm, uint32_t feature)
+{
+  struct ps_display *d = data;
+
+  if (feature == WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+    d->cm_parametric = true;
+  else if (feature == WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)
+    d->cm_mastering = true;
+  else if (feature == WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB)
+    d->cm_scrgb = true;
+}
+
+static void
+cm_supported_tf_named (void *data, struct wp_color_manager_v1 *cm, uint32_t tf)
+{
+  if (tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)
+    ((struct ps_display *) data)->cm_tf_pq = true;
+}
+
+static void
+cm_supported_primaries_named (void *data, struct wp_color_manager_v1 *cm, uint32_t primaries)
+{
+  if (primaries == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
+    ((struct ps_display *) data)->cm_primaries_bt2020 = true;
+}
+
+static void cm_done (void *data, struct wp_color_manager_v1 *cm) {}
+
+static const struct wp_color_manager_v1_listener color_manager_listener = {
+  cm_supported_intent, cm_supported_feature, cm_supported_tf_named,
+  cm_supported_primaries_named, cm_done,
+};
+
 static void
 registry_global (void *data, struct wl_registry *registry, uint32_t name,
                  const char *interface, uint32_t version)
@@ -190,6 +247,11 @@ registry_global (void *data, struct wl_registry *registry, uint32_t name,
 
   if (!strcmp (interface, zwp_linux_dmabuf_v1_interface.name) && version >= 4)
     d->dmabuf = wl_registry_bind (registry, name, &zwp_linux_dmabuf_v1_interface, 4);
+  else if (!strcmp (interface, wp_color_manager_v1_interface.name))
+    {
+      d->color_manager = wl_registry_bind (registry, name, &wp_color_manager_v1_interface, 1);
+      wp_color_manager_v1_add_listener (d->color_manager, &color_manager_listener, d);
+    }
 }
 
 static void registry_global_remove (void *data, struct wl_registry *registry, uint32_t name) {}
@@ -235,6 +297,7 @@ get_display (struct wl_display *wl_display)
   wl_proxy_set_queue ((struct wl_proxy *) d->wrapper, d->queue);
   d->registry = wl_display_get_registry (d->wrapper);
   wl_registry_add_listener (d->registry, &registry_listener, d);
+  wl_display_roundtrip_queue (wl_display, d->queue);
   wl_display_roundtrip_queue (wl_display, d->queue);
 
   if (d->dmabuf)
@@ -501,6 +564,183 @@ destroy_swapchain (struct ps_swapchain *sc)
   free (sc);
 }
 
+/* Colour management */
+
+static bool
+color_space_supported (struct ps_display *d, VkColorSpaceKHR color_space)
+{
+  switch (color_space)
+    {
+    case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+    /* The game describes its colours to the compositor itself (mpv) */
+    case VK_COLOR_SPACE_PASS_THROUGH_EXT:
+      return true;
+    case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+      return d->color_manager && d->cm_parametric && d->cm_tf_pq && d->cm_primaries_bt2020;
+    case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+      return d->color_manager && d->cm_scrgb;
+    default:
+      return false;
+    }
+}
+
+/* The colour management surface of @wl_surface, created once */
+static int
+color_surface_slot (struct ps_display *d, struct wl_surface *wl_surface, bool create,
+                    struct wl_surface *wrapper)
+{
+  int free_slot = -1;
+
+  for (int i = 0; i < MAX_COLOR_SURFACES; i++)
+    {
+      if (d->color_surfaces[i].wl_surface == wl_surface)
+        return i;
+      if (!d->color_surfaces[i].wl_surface && free_slot < 0)
+        free_slot = i;
+    }
+  if (!create || free_slot < 0)
+    return -1;
+  d->color_surfaces[free_slot].wl_surface = wl_surface;
+  d->color_surfaces[free_slot].cm_surface =
+    wp_color_manager_v1_get_surface (d->color_manager, wrapper);
+  d->color_surfaces[free_slot].has_description = false;
+  return free_slot;
+}
+
+struct description_wait {
+  bool ready, failed;
+};
+
+static void
+description_failed (void *data, struct wp_image_description_v1 *desc, uint32_t cause,
+                    const char *msg)
+{
+  ((struct description_wait *) data)->failed = true;
+  ps_log ("the compositor refused the image description: %s", msg);
+}
+
+static void
+description_ready (void *data, struct wp_image_description_v1 *desc, uint32_t identity)
+{
+  ((struct description_wait *) data)->ready = true;
+}
+
+static void
+description_ready2 (void *data, struct wp_image_description_v1 *desc,
+                    uint32_t identity_hi, uint32_t identity_lo)
+{
+  ((struct description_wait *) data)->ready = true;
+}
+
+static const struct wp_image_description_v1_listener description_listener = {
+  description_failed, description_ready, description_ready2,
+};
+
+static uint32_t
+chromaticity (float value)
+{
+  return (uint32_t) (value * 1000000.0f + 0.5f);
+}
+
+/* Sets the swapchain's colour space (and HDR metadata) on its surface, for
+ * the next commit. Called with the display lock held. */
+static void
+apply_description (struct ps_swapchain *sc)
+{
+  struct ps_display *d = sc->display;
+  int slot;
+
+  sc->description_dirty = false;
+
+  if (sc->color_space == VK_COLOR_SPACE_PASS_THROUGH_EXT)
+    return;
+
+  if (sc->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+    {
+      /* Back to the default (sRGB) if an HDR swapchain set one before */
+      slot = color_surface_slot (d, sc->app_surface, false, NULL);
+      if (slot >= 0 && d->color_surfaces[slot].has_description)
+        {
+          wp_color_management_surface_v1_unset_image_description (d->color_surfaces[slot].cm_surface);
+          d->color_surfaces[slot].has_description = false;
+        }
+      return;
+    }
+
+  struct wp_image_description_v1 *desc;
+  if (sc->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+    desc = wp_color_manager_v1_create_windows_scrgb (d->color_manager);
+  else
+    {
+      struct wp_image_description_creator_params_v1 *params =
+        wp_color_manager_v1_create_parametric_creator (d->color_manager);
+      wp_image_description_creator_params_v1_set_tf_named (params,
+        WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+      wp_image_description_creator_params_v1_set_primaries_named (params,
+        WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+
+      const VkHdrMetadataEXT *m = &sc->hdr_metadata;
+      if (sc->have_hdr_metadata && m->maxLuminance > 0 && m->maxLuminance > m->minLuminance)
+        {
+          if (d->cm_mastering)
+            {
+              wp_image_description_creator_params_v1_set_mastering_display_primaries (params,
+                chromaticity (m->displayPrimaryRed.x), chromaticity (m->displayPrimaryRed.y),
+                chromaticity (m->displayPrimaryGreen.x), chromaticity (m->displayPrimaryGreen.y),
+                chromaticity (m->displayPrimaryBlue.x), chromaticity (m->displayPrimaryBlue.y),
+                chromaticity (m->whitePoint.x), chromaticity (m->whitePoint.y));
+            }
+          wp_image_description_creator_params_v1_set_mastering_luminance (params,
+            (uint32_t) (m->minLuminance * 10000.0f + 0.5f), (uint32_t) (m->maxLuminance + 0.5f));
+          if (m->maxContentLightLevel > 0)
+            wp_image_description_creator_params_v1_set_max_cll (params,
+              (uint32_t) (m->maxContentLightLevel + 0.5f));
+          if (m->maxFrameAverageLightLevel > 0 &&
+              m->maxFrameAverageLightLevel <= m->maxContentLightLevel)
+            wp_image_description_creator_params_v1_set_max_fall (params,
+              (uint32_t) (m->maxFrameAverageLightLevel + 0.5f));
+        }
+      desc = wp_image_description_creator_params_v1_create (params);
+    }
+
+  struct description_wait wait = { 0 };
+  wp_image_description_v1_add_listener (desc, &description_listener, &wait);
+  while (!wait.ready && !wait.failed)
+    if (dispatch_timeout (d, 1000) <= 0)
+      break;
+
+  if (wait.ready)
+    {
+      slot = color_surface_slot (d, sc->app_surface, true, sc->surface);
+      if (slot >= 0)
+        {
+          wp_color_management_surface_v1_set_image_description (
+            d->color_surfaces[slot].cm_surface, desc,
+            WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+          d->color_surfaces[slot].has_description = true;
+          ps_dbg ("image description: %s%s",
+                  sc->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ?
+                  "scRGB" : "PQ / BT.2020",
+                  sc->have_hdr_metadata ? ", with the game's HDR metadata" : "");
+        }
+    }
+  wp_image_description_v1_destroy (desc);
+}
+
+void
+ps_set_hdr_metadata (struct ps_device *dev, VkSwapchainKHR handle,
+                     const VkHdrMetadataEXT *metadata)
+{
+  struct ps_swapchain *sc = from_handle (handle);
+
+  pthread_mutex_lock (&sc->lock);
+  sc->hdr_metadata = *metadata;
+  sc->hdr_metadata.pNext = NULL;
+  sc->have_hdr_metadata = true;
+  sc->description_dirty = true;
+  pthread_mutex_unlock (&sc->lock);
+}
+
 /* VK_ERROR_FEATURE_NOT_PRESENT: not taken over, the caller goes down the chain */
 VkResult
 ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info,
@@ -512,11 +752,6 @@ ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info
 
   if (!dev->can_engage || !surface)
     return VK_ERROR_FEATURE_NOT_PRESENT;
-  if (info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-    {
-      ps_dbg ("colour space %d: not taken over (only sRGB so far)", info->imageColorSpace);
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
   if (info->imageArrayLayers != 1 ||
       !map_format (info->imageFormat, info->compositeAlpha, &scanout_format, &drm_format))
     {
@@ -533,6 +768,12 @@ ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info
       ps_dbg ("the game renders on the compositor's GPU: not taken over");
       return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+  if (!color_space_supported (display, info->imageColorSpace))
+    {
+      ps_log ("colour space %d isn't supported by the compositor: not taken over",
+              info->imageColorSpace);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
   struct ps_swapchain *sc = calloc (1, sizeof *sc);
   sc->dev = dev;
@@ -543,6 +784,9 @@ ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info
   sc->scanout_format = scanout_format;
   sc->drm_format = drm_format;
   sc->present_mode = info->presentMode;
+  sc->color_space = info->imageColorSpace;
+  sc->app_surface = surface->wl_surface;
+  sc->description_dirty = true;
   for (int i = 0; i < N_SCANOUT_BUFFERS; i++)
     sc->buffers[i].fd = -1;
 
@@ -619,9 +863,9 @@ ps_create_swapchain (struct ps_device *dev, const VkSwapchainCreateInfoKHR *info
   if (slot < 0)
     goto fail;
 
-  ps_log ("taking over a %ux%u swapchain (%u images, %.4s, present mode %d): "
+  ps_log ("taking over a %ux%u swapchain (%u images, %.4s, colour space %d, present mode %d): "
           "copies into the compositor GPU's buffers", sc->extent.width, sc->extent.height,
-          sc->n_images, (char *) &sc->drm_format, sc->present_mode);
+          sc->n_images, (char *) &sc->drm_format, sc->color_space, sc->present_mode);
   *out = (VkSwapchainKHR) (uintptr_t) sc;
   return VK_SUCCESS;
 
@@ -874,6 +1118,12 @@ present_one (struct ps_swapchain *sc, uint32_t index,
       buf->fence_pending = false;
     }
 
+  pthread_mutex_lock (&sc->lock);
+  bool dirty = sc->description_dirty;
+  pthread_mutex_unlock (&sc->lock);
+  if (dirty)
+    apply_description (sc);
+
   if (!sc->frame_callback)
     {
       sc->frame_callback = wl_surface_frame (sc->surface);
@@ -920,11 +1170,4 @@ ps_queue_present (struct ps_device *dev, VkQueue queue, const VkPresentInfoKHR *
         result = r;
     }
   return result;
-}
-
-void
-ps_set_hdr_metadata (struct ps_device *dev, VkSwapchainKHR handle,
-                     const VkHdrMetadataEXT *metadata)
-{
-  /* sRGB swapchains only so far */
 }

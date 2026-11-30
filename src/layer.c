@@ -337,15 +337,37 @@ ps_CreateDevice (VkPhysicalDevice pd, const VkDeviceCreateInfo *info,
   VkDeviceQueueCreateInfo *queues = calloc (info->queueCreateInfoCount + 1, sizeof *queues);
   float *priorities = NULL;
   uint32_t n_queues = info->queueCreateInfoCount, own_queue_index = 0;
-  bool have_queue = false;
+  VkDeviceQueueCreateFlags own_queue_flags = 0;
+  bool have_queue = false, borrowed = false;
   memcpy (queues, info->pQueueCreateInfos, n_queues * sizeof *queues);
   if (family != UINT32_MAX)
     {
-      int existing = -1;
+      /* All entries of the family count towards its queues */
+      uint32_t used = 0;
+      int plain = -1, shared = -1;
       for (uint32_t i = 0; i < n_queues; i++)
-        if (queues[i].queueFamilyIndex == family && !queues[i].flags)
-          existing = i;
-      if (existing < 0)
+        {
+          if (queues[i].queueFamilyIndex != family)
+            continue;
+          used += queues[i].queueCount;
+          if (!queues[i].flags)
+            plain = i;
+          else if (queues[i].flags == VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR)
+            shared = i;
+        }
+
+      if (used < families[family].queueCount && plain >= 0)
+        {
+          uint32_t count = queues[plain].queueCount;
+          priorities = calloc (count + 1, sizeof *priorities);
+          memcpy (priorities, queues[plain].pQueuePriorities, count * sizeof *priorities);
+          priorities[count] = 1.0f;
+          queues[plain].queueCount = count + 1;
+          queues[plain].pQueuePriorities = priorities;
+          own_queue_index = count;
+          have_queue = true;
+        }
+      else if (used < families[family].queueCount && shared < 0)
         {
           static const float one = 1.0f;
           queues[n_queues++] = (VkDeviceQueueCreateInfo) {
@@ -354,16 +376,13 @@ ps_CreateDevice (VkPhysicalDevice pd, const VkDeviceCreateInfo *info,
           own_queue_index = 0;
           have_queue = true;
         }
-      else if (queues[existing].queueCount < families[family].queueCount)
+      else if (shared >= 0)
         {
-          uint32_t count = queues[existing].queueCount;
-          priorities = calloc (count + 1, sizeof *priorities);
-          memcpy (priorities, queues[existing].pQueuePriorities, count * sizeof *priorities);
-          priorities[count] = 1.0f;
-          queues[existing].queueCount = count + 1;
-          queues[existing].pQueuePriorities = priorities;
-          own_queue_index = count;
-          have_queue = true;
+          /* The game's queues are internally synchronized (VK_KHR_internally_
+           * synchronized_queues): the layer can submit on one of them */
+          own_queue_index = queues[shared].queueCount - 1;
+          own_queue_flags = queues[shared].flags;
+          have_queue = borrowed = true;
         }
     }
   free (families);
@@ -373,6 +392,19 @@ ps_CreateDevice (VkPhysicalDevice pd, const VkDeviceCreateInfo *info,
   modified.ppEnabledExtensionNames = exts;
   modified.queueCreateInfoCount = n_queues;
   modified.pQueueCreateInfos = queues;
+
+  if (ps_debug)
+    {
+      for (uint32_t i = 0; i < n_queues; i++)
+        ps_log ("vkCreateDevice queue info %u: family %u count %u flags 0x%x pNext %p", i,
+                queues[i].queueFamilyIndex, queues[i].queueCount, queues[i].flags,
+                queues[i].pNext);
+      for (uint32_t i = 0; i < n_exts; i++)
+        ps_log ("vkCreateDevice extension %s%s", exts[i],
+                i >= info->enabledExtensionCount ? " (added)" : "");
+      for (const VkBaseInStructure *p = info->pNext; p; p = p->pNext)
+        ps_log ("vkCreateDevice pNext sType %d", p->sType);
+    }
 
   VkResult result = create (pd, &modified, alloc, out);
   free (exts);
@@ -415,9 +447,16 @@ ps_CreateDevice (VkPhysicalDevice pd, const VkDeviceCreateInfo *info,
   if (have_queue)
     {
       dev->queue_family = family;
-      dev->GetDeviceQueue (*out, family, own_queue_index, &dev->queue);
-      if (dev->set_loader_data)
+      if (own_queue_flags && dev->GetDeviceQueue2)
+        dev->GetDeviceQueue2 (*out, &(VkDeviceQueueInfo2) {
+            VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, .flags = own_queue_flags,
+            .queueFamilyIndex = family, .queueIndex = own_queue_index }, &dev->queue);
+      else if (!own_queue_flags)
+        dev->GetDeviceQueue (*out, family, own_queue_index, &dev->queue);
+      /* A borrowed queue is the game's: the loader already knows it */
+      if (dev->queue && !borrowed && dev->set_loader_data)
         dev->set_loader_data (*out, dev->queue);
+      have_queue = dev->queue != VK_NULL_HANDLE;
     }
 
   dev->can_engage = have_all && have_queue && dev->has_drm_props && dev->set_loader_data;
@@ -594,13 +633,16 @@ device_intercept (const char *name)
   return NULL;
 }
 
-PS_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-vkGetDeviceProcAddr (VkDevice device, const char *name)
+/* The loader gets these static functions, never the exported names: in a
+ * program linked to libvulkan those names resolve to the loader's own
+ * trampolines. */
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ps_GetDeviceProcAddr (VkDevice device, const char *name)
 {
   PFN_vkVoidFunction f;
 
   if (!strcmp (name, "vkGetDeviceProcAddr"))
-    return (PFN_vkVoidFunction) vkGetDeviceProcAddr;
+    return (PFN_vkVoidFunction) ps_GetDeviceProcAddr;
 
   struct ps_device *dev = device_from_key (dispatch_key (device));
   if (!dev)
@@ -615,8 +657,8 @@ vkGetDeviceProcAddr (VkDevice device, const char *name)
   return f ? f : down;
 }
 
-PS_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-vkGetInstanceProcAddr (VkInstance vk_instance, const char *name)
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ps_GetInstanceProcAddr (VkInstance vk_instance, const char *name)
 {
 #define F(n) if (!strcmp (name, "vk" #n)) return (PFN_vkVoidFunction) ps_##n;
   F (CreateInstance)
@@ -627,9 +669,9 @@ vkGetInstanceProcAddr (VkInstance vk_instance, const char *name)
   F (DestroySurfaceKHR)
 #undef F
   if (!strcmp (name, "vkGetInstanceProcAddr"))
-    return (PFN_vkVoidFunction) vkGetInstanceProcAddr;
+    return (PFN_vkVoidFunction) ps_GetInstanceProcAddr;
   if (!strcmp (name, "vkGetDeviceProcAddr"))
-    return (PFN_vkVoidFunction) vkGetDeviceProcAddr;
+    return (PFN_vkVoidFunction) ps_GetDeviceProcAddr;
 
   if (!vk_instance)
     return NULL;
@@ -643,6 +685,18 @@ vkGetInstanceProcAddr (VkInstance vk_instance, const char *name)
   return instance->gipa (vk_instance, name);
 }
 
+PS_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr (VkInstance vk_instance, const char *name)
+{
+  return ps_GetInstanceProcAddr (vk_instance, name);
+}
+
+PS_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetDeviceProcAddr (VkDevice device, const char *name)
+{
+  return ps_GetDeviceProcAddr (device, name);
+}
+
 PS_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 vkNegotiateLoaderLayerInterfaceVersion (VkNegotiateLayerInterface *iface)
 {
@@ -651,8 +705,8 @@ vkNegotiateLoaderLayerInterfaceVersion (VkNegotiateLayerInterface *iface)
   ps_debug = debug && *debug && strcmp (debug, "0");
   if (iface->loaderLayerInterfaceVersion > 2)
     iface->loaderLayerInterfaceVersion = 2;
-  iface->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
-  iface->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
+  iface->pfnGetInstanceProcAddr = ps_GetInstanceProcAddr;
+  iface->pfnGetDeviceProcAddr = ps_GetDeviceProcAddr;
   iface->pfnGetPhysicalDeviceProcAddr = NULL;
   return VK_SUCCESS;
 }

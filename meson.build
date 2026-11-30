@@ -18,6 +18,7 @@ protocols_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir')
 protocol_sources = []
 foreach p : [
   ['linux-dmabuf-v1', 'stable/linux-dmabuf/linux-dmabuf-v1.xml'],
+  ['color-management-v1', 'staging/color-management/color-management-v1.xml'],
 ]
   xml = protocols_dir / p[1]
   protocol_sources += custom_target(p[0] + '-client-protocol.h',

@@ -1,6 +1,7 @@
 /* The device functions the layer calls down the chain */
 PS_DEVICE_FUNC (DestroyDevice)
 PS_DEVICE_FUNC (GetDeviceQueue)
+PS_DEVICE_FUNC (GetDeviceQueue2)
 PS_DEVICE_FUNC (CreateSwapchainKHR)
 PS_DEVICE_FUNC (DestroySwapchainKHR)
 PS_DEVICE_FUNC (GetSwapchainImagesKHR)
