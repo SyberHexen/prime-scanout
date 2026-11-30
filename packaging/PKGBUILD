@@ -1,0 +1,30 @@
+# Builds the prime-scanout Vulkan layer from git
+pkgname=prime-scanout-git
+_pkgname=prime-scanout
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Vulkan layer letting the compositor's GPU scan out a game rendered on another GPU (Wayland)"
+arch=('x86_64')
+url="https://github.com/SyberHexen/prime-scanout"
+license=('MIT')
+depends=('glibc' 'libdrm' 'mesa' 'vulkan-icd-loader' 'wayland')
+makedepends=('git' 'meson' 'ninja' 'vulkan-headers' 'wayland-protocols')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("git+https://github.com/SyberHexen/prime-scanout.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  arch-meson "$_pkgname" build
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 "$_pkgname/LICENSE" -t "$pkgdir/usr/share/licenses/$pkgname"
+}
