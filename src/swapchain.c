@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <gbm.h>
 #include <linux/dma-buf.h>
@@ -113,6 +114,10 @@ struct ps_swapchain {
 
   bool logged_first_present;
   uint64_t presents;
+  uint64_t dropped;
+  /* Debug: presents per second over 5 s windows */
+  double stats_start;
+  uint64_t stats_presents, stats_dropped;
 };
 
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -142,26 +147,27 @@ from_handle (VkSwapchainKHR handle)
 
 /* Wayland */
 
+static double
+now_ms (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* Dispatches the layer's queue, waiting at most @timeout_ms for events.
+ * libwayland's own timeout dispatch copes with the game's threads reading
+ * the same connection (their reads fill the layer's queue too). Returns the
+ * number of events dispatched, 0 on timeout, -1 on error. */
 static int
 dispatch_timeout (struct ps_display *d, int timeout_ms)
 {
-  if (wl_display_prepare_read_queue (d->display, d->queue) != 0)
-    return wl_display_dispatch_queue_pending (d->display, d->queue);
+  struct timespec timeout = {
+    .tv_sec = timeout_ms / 1000, .tv_nsec = (long) (timeout_ms % 1000) * 1000000 };
 
   wl_display_flush (d->display);
-  struct pollfd pfd = { wl_display_get_fd (d->display), POLLIN };
-  int ret;
-  do
-    ret = poll (&pfd, 1, timeout_ms);
-  while (ret < 0 && errno == EINTR);
-  if (ret <= 0)
-    {
-      wl_display_cancel_read (d->display);
-      return ret;
-    }
-  if (wl_display_read_events (d->display) < 0)
-    return -1;
-  return wl_display_dispatch_queue_pending (d->display, d->queue);
+  return wl_display_dispatch_queue_timeout (d->display, d->queue, &timeout);
 }
 
 static void
@@ -961,27 +967,39 @@ ps_acquire_next_image (struct ps_device *dev, VkSwapchainKHR handle, uint64_t ti
 
 /* A buffer the compositor has released and the GPU is done with */
 static struct scanout_buffer *
-get_free_buffer (struct ps_swapchain *sc)
+find_free_buffer (struct ps_swapchain *sc)
 {
-  for (int attempt = 0; attempt < 2; attempt++)
+  for (int i = 0; i < N_SCANOUT_BUFFERS; i++)
     {
-      for (int i = 0; i < N_SCANOUT_BUFFERS; i++)
+      struct scanout_buffer *buf = &sc->buffers[i];
+      if (buf->busy)
+        continue;
+      if (buf->fence_pending)
         {
-          struct scanout_buffer *buf = &sc->buffers[i];
-          if (buf->busy)
-            continue;
-          if (buf->fence_pending)
-            {
-              sc->dev->WaitForFences (sc->dev->device, 1, &buf->fence, VK_TRUE, UINT64_MAX);
-              sc->dev->ResetFences (sc->dev->device, 1, &buf->fence);
-              buf->fence_pending = false;
-            }
-          return buf;
+          sc->dev->WaitForFences (sc->dev->device, 1, &buf->fence, VK_TRUE, UINT64_MAX);
+          sc->dev->ResetFences (sc->dev->device, 1, &buf->fence);
+          buf->fence_pending = false;
         }
-      if (dispatch_timeout (sc->display, BUFFER_WAIT_TIMEOUT_MS) <= 0 && attempt)
-        break;
+      return buf;
     }
   return NULL;
+}
+
+static struct scanout_buffer *
+get_free_buffer (struct ps_swapchain *sc)
+{
+  struct ps_display *d = sc->display;
+  double deadline = now_ms () + BUFFER_WAIT_TIMEOUT_MS;
+  struct scanout_buffer *buf;
+
+  wl_display_dispatch_queue_pending (d->display, d->queue);
+  while (!(buf = find_free_buffer (sc)))
+    {
+      int left = (int) (deadline - now_ms ());
+      if (left <= 0 || dispatch_timeout (d, left) < 0)
+        return NULL;
+    }
+  return buf;
 }
 
 static VkResult
@@ -999,17 +1017,25 @@ present_one (struct ps_swapchain *sc, uint32_t index,
   if (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR ||
       sc->present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)
     {
+      double deadline = now_ms () + FRAME_WAIT_TIMEOUT_MS;
       while (sc->frame_callback)
-        if (dispatch_timeout (d, FRAME_WAIT_TIMEOUT_MS) <= 0)
-          break;
+        {
+          int left = (int) (deadline - now_ms ());
+          if (left <= 0 || dispatch_timeout (d, left) < 0)
+            break;
+        }
     }
 
   struct scanout_buffer *buf = get_free_buffer (sc);
   if (!buf)
     {
+      /* The frame is dropped, the swapchain carries on */
+      sc->dropped++;
+      if (sc->dropped == 1 || !(sc->dropped % 100))
+        ps_log ("no buffer came back from the compositor in %d ms: dropped %" PRIu64 " frame(s)",
+                BUFFER_WAIT_TIMEOUT_MS, sc->dropped);
       pthread_mutex_unlock (&d->lock);
-      ps_log ("no buffer came back from the compositor");
-      return VK_ERROR_OUT_OF_DATE_KHR;
+      return VK_SUCCESS;
     }
 
   /* Copy the game's image into the compositor GPU's buffer */
@@ -1136,6 +1162,23 @@ present_one (struct ps_swapchain *sc, uint32_t index,
   buf->busy = true;
   sc->presents++;
   pthread_mutex_unlock (&d->lock);
+
+  if (ps_debug)
+    {
+      double t = now_ms ();
+      if (!sc->stats_start)
+        sc->stats_start = t;
+      else if (t - sc->stats_start >= 5000)
+        {
+          double seconds = (t - sc->stats_start) / 1000;
+          ps_log ("%ux%u: %.1f presents/s, %.1f dropped/s", sc->extent.width, sc->extent.height,
+                  (sc->presents - sc->stats_presents) / seconds,
+                  (sc->dropped - sc->stats_dropped) / seconds);
+          sc->stats_start = t;
+          sc->stats_presents = sc->presents;
+          sc->stats_dropped = sc->dropped;
+        }
+    }
 
   if (!sc->logged_first_present)
     {
