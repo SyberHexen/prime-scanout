@@ -42,9 +42,9 @@ manifest.set('library_path', 'libVkLayer_prime_scanout.so')
 configure_file(input: 'layer/VkLayer_prime_scanout.json.in',
   output: 'VkLayer_prime_scanout.json',
   configuration: manifest,
-  install_dir: get_option('datadir') / 'vulkan' / 'implicit_layer.d')
+  install_dir: get_option('datadir') / 'vulkan' / 'explicit_layer.d')
 
-# For running from the build tree: VK_ADD_IMPLICIT_LAYER_PATH=<builddir>/dev
+# For running from the build tree: VK_ADD_LAYER_PATH=<builddir>/dev
 dev_manifest = configuration_data()
 dev_manifest.set('library_path', meson.current_build_dir() / 'libVkLayer_prime_scanout.so')
 configure_file(input: 'layer/VkLayer_prime_scanout.json.in',

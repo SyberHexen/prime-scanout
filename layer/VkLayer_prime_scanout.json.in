@@ -6,12 +6,6 @@
     "implementation_version": "1",
     "library_path": "@library_path@",
     "type": "GLOBAL",
-    "api_version": "1.4.0",
-    "enable_environment": {
-      "PRIME_SCANOUT": "1"
-    },
-    "disable_environment": {
-      "DISABLE_PRIME_SCANOUT": "1"
-    }
+    "api_version": "1.4.0"
   }
 }

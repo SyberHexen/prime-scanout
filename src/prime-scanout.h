@@ -8,6 +8,10 @@
  * swapchain of such a game on Wayland: the game renders into images in its
  * GPU's memory, and each present copies the image into a buffer the
  * compositor's GPU allocated, which the compositor can then scan out.
+ *
+ * An explicit layer, enabled with VK_INSTANCE_LAYERS=VK_LAYER_prime_scanout:
+ * the loader puts those below every implicit layer, so layers that present
+ * frames of their own (lsfg-vk's frame generation) present through it.
  */
 #pragma once
 
