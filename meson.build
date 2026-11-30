@@ -37,7 +37,8 @@ layer = shared_library('VkLayer_prime_scanout',
   install: true)
 
 manifest = configuration_data()
-manifest.set('library_path', get_option('prefix') / get_option('libdir') / 'libVkLayer_prime_scanout.so')
+# A bare name, found on the library path (also inside Steam's container)
+manifest.set('library_path', 'libVkLayer_prime_scanout.so')
 configure_file(input: 'layer/VkLayer_prime_scanout.json.in',
   output: 'VkLayer_prime_scanout.json',
   configuration: manifest,
