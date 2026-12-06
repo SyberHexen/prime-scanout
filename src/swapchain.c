@@ -660,6 +660,19 @@ chromaticity (float value)
   return (uint32_t) (value * 1000000.0f + 0.5f);
 }
 
+/* GE-Proton's Wine sets the surface's image description itself when its HDR
+ * colorspace layer is active, unless WINE_WAYLAND_HDR_NATIVE hands HDR to the
+ * driver. A surface can have only one colour management object, so a second
+ * one from us is a protocol error that ends the game's Wayland connection. */
+static bool
+wine_sets_description (void)
+{
+  const char *layer = getenv ("WINE_HDR_COLORSPACE_LAYER");
+  const char *native = getenv ("WINE_WAYLAND_HDR_NATIVE");
+
+  return layer && strcmp (layer, "0") != 0 && !(native && strcmp (native, "0") != 0);
+}
+
 /* Sets the swapchain's colour space (and HDR metadata) on its surface, for
  * the next commit. Called with the display lock held. */
 static void
@@ -672,6 +685,15 @@ apply_description (struct ps_swapchain *sc)
 
   if (sc->color_space == VK_COLOR_SPACE_PASS_THROUGH_EXT)
     return;
+
+  if (sc->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && wine_sets_description ())
+    {
+      static bool logged;
+      if (!logged)
+        ps_log ("Wine describes the surface's colours itself, leaving it to Wine");
+      logged = true;
+      return;
+    }
 
   if (sc->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
     {
